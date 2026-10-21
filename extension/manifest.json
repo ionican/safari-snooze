@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Tab Snooze",
+  "version": "0.1.0",
+  "description": "Right-click a tab to close it and reopen it later.",
+  "permissions": [
+    "contextMenus",
+    "alarms",
+    "storage",
+    "tabs"
+  ],
+  "background": {
+    "scripts": [
+      "snooze.js",
+      "background.js"
+    ]
+  },
+  "action": {
+    "default_title": "Snoozed tabs"
+  }
+}
