@@ -5,6 +5,16 @@ const PARENT_ID = "snooze";
 const ALARM_PREFIX = "wake:";
 const DIAG_LIMIT = 20;
 
+// Runs storage read-modify-write tasks one at a time. Without this, an alarm
+// that wakes the background page triggers both the load-time and the alarm
+// wakeDue calls, each reads the same list, and the tab opens twice.
+let queue = Promise.resolve();
+function serial(task) {
+  const run = queue.then(task, task);
+  queue = run.catch(() => {});
+  return run;
+}
+
 async function getSnoozed() {
   const { snoozed = [] } = await api.storage.local.get("snoozed");
   return snoozed;
@@ -38,6 +48,7 @@ async function snoozeTab(tab, optionId, info) {
     clickedTab: tab ? { id: tab.id, url: tab.url, title: tab.title, active: tab.active } : null,
     highlightedTabIds: highlighted.map((t) => t.id),
   });
+  // A blank or start-page tab reports no URL; there is nothing to reopen.
   if (!tab?.url) return;
 
   const item = {
@@ -78,24 +89,31 @@ async function rearm() {
 }
 
 api.contextMenus.onClicked.addListener((info, tab) => {
-  if (SNOOZE_OPTIONS.some((o) => o.id === info.menuItemId)) snoozeTab(tab, info.menuItemId, info);
+  if (SNOOZE_OPTIONS.some((o) => o.id === info.menuItemId)) serial(() => snoozeTab(tab, info.menuItemId, info));
 });
 
 api.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name.startsWith(ALARM_PREFIX)) wakeDue("alarm");
+  if (alarm.name.startsWith(ALARM_PREFIX)) serial(() => wakeDue("alarm"));
 });
 
 api.action.onClicked.addListener(() => {
   api.tabs.create({ url: api.runtime.getURL("list.html") });
 });
 
-api.runtime.onStartup.addListener(async () => {
-  await logDiag({ event: "startup" });
-  await wakeDue("startup");
-  await rearm();
+api.runtime.onStartup.addListener(() =>
+  serial(async () => {
+    await logDiag({ event: "startup" });
+    await wakeDue("startup");
+    await rearm();
+  }),
+);
+
+// Safari drops the menu on an extension update after the load-time build has
+// run, so rebuild it here too.
+api.runtime.onInstalled.addListener(() => {
+  serial(buildMenus);
+  serial(() => logDiag({ event: "installed" }));
 });
 
-api.runtime.onInstalled.addListener(() => logDiag({ event: "installed" }));
-
-buildMenus();
-wakeDue("load");
+serial(buildMenus);
+serial(() => wakeDue("load"));
