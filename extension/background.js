@@ -31,6 +31,12 @@ async function logDiag(entry) {
   await api.storage.local.set({ diag: diag.slice(0, DIAG_LIMIT) });
 }
 
+// Menu rebuilds get their own queue so a snooze never waits behind them.
+let menuQueue = Promise.resolve();
+function rebuildMenus() {
+  menuQueue = menuQueue.then(buildMenus, buildMenus).catch(() => {});
+}
+
 async function buildMenus() {
   await api.contextMenus.removeAll();
   // Safari: child items do not inherit contexts from their parent.
@@ -40,29 +46,22 @@ async function buildMenus() {
   }
 }
 
-async function snoozeTab(tab, optionId, info) {
-  const highlighted = await api.tabs.query({ highlighted: true, currentWindow: true });
-  await logDiag({
-    event: "click",
-    menuItemId: info.menuItemId,
-    clickedTab: tab ? { id: tab.id, url: tab.url, title: tab.title, active: tab.active } : null,
-    highlightedTabIds: highlighted.map((t) => t.id),
-  });
-  // A blank or start-page tab reports no URL; there is nothing to reopen.
-  if (!tab?.url) return;
-
-  const item = {
-    id: crypto.randomUUID(),
-    url: tab.url,
-    title: tab.title || tab.url,
-    wake: wakeTime(optionId),
-    snoozedAt: Date.now(),
-  };
-  const snoozed = await getSnoozed();
-  snoozed.push(item);
-  await setSnoozed(snoozed);
+// Saves an already-closed tab to the snooze list. If the save fails, reopens
+// the tab rather than lose it.
+async function saveSnooze(item, closed, pageAgeMs) {
+  try {
+    const snoozed = await getSnoozed();
+    snoozed.push(item);
+    await setSnoozed(snoozed);
+  } catch (err) {
+    await closed.catch(() => {});
+    await api.tabs.create({ url: item.url, active: true });
+    throw err;
+  }
   api.alarms.create(ALARM_PREFIX + item.id, { when: item.wake });
-  await api.tabs.remove(tab.id);
+  const closeMs = await closed.catch(() => null);
+  // page_age_ms near zero means the click had to start the background page.
+  await logDiag({ event: "snooze", close_ms: closeMs, save_ms: Date.now() - item.snoozedAt, page_age_ms: pageAgeMs });
 }
 
 // Opens every due tab. Runs on each alarm and on startup, so tabs that fell
@@ -89,7 +88,21 @@ async function rearm() {
 }
 
 api.contextMenus.onClicked.addListener((info, tab) => {
-  if (SNOOZE_OPTIONS.some((o) => o.id === info.menuItemId)) serial(() => snoozeTab(tab, info.menuItemId, info));
+  if (!SNOOZE_OPTIONS.some((o) => o.id === info.menuItemId)) return;
+  // A blank or start-page tab reports no URL; there is nothing to reopen.
+  if (!tab?.url) return;
+  const pageAgeMs = Math.round(performance.now());
+  const item = {
+    id: crypto.randomUUID(),
+    url: tab.url,
+    title: tab.title || tab.url,
+    wake: wakeTime(info.menuItemId),
+    snoozedAt: Date.now(),
+  };
+  // Close the tab before saving, outside the queue, so it goes at once even
+  // while start-up work is still queued.
+  const closed = api.tabs.remove(tab.id).then(() => Date.now() - item.snoozedAt);
+  serial(() => saveSnooze(item, closed, pageAgeMs));
 });
 
 api.alarms.onAlarm.addListener((alarm) => {
@@ -111,9 +124,9 @@ api.runtime.onStartup.addListener(() =>
 // Safari drops the menu on an extension update after the load-time build has
 // run, so rebuild it here too.
 api.runtime.onInstalled.addListener(() => {
-  serial(buildMenus);
+  rebuildMenus();
   serial(() => logDiag({ event: "installed" }));
 });
 
-serial(buildMenus);
+rebuildMenus();
 serial(() => wakeDue("load"));
